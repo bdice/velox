@@ -16,7 +16,12 @@
 
 #include "velox/dwio/nimble/selective/ReaderBase.h"
 
+#include <algorithm>
+#include <charconv>
 #include <cstring>
+#include <optional>
+#include <string_view>
+#include <vector>
 
 #include "velox/buffer/Buffer.h"
 #include "velox/common/file/File.h"
@@ -88,12 +93,134 @@ std::shared_ptr<const facebook::nimble::Type> loadSchema(
   return SchemaDeserializer::deserialize(section->content().data(), &pool);
 }
 
+// Returns the field ID in the attribute 'key' of 'type', or std::nullopt if
+// 'type' has no such attribute or its value is not an integer.
+std::optional<int32_t> getFieldId(const Type& type, std::string_view key) {
+  for (const auto& [attributeKey, value] : type.attributes()) {
+    if (attributeKey != key) {
+      continue;
+    }
+    int32_t fieldId{0};
+    const auto* end = value.data() + value.size();
+    const auto result = std::from_chars(value.data(), end, fieldId);
+    if (result.ec == std::errc{} && result.ptr == end) {
+      return fieldId;
+    }
+  }
+  return std::nullopt;
+}
+
+// Sets the field ID in the attribute 'key' of each node of 'nimbleType' into
+// 'fieldIds' at the ID of the matching node of 'veloxType', the type that
+// convertToVeloxType() returns for 'nimbleType'. The nodes match as in
+// convertToVeloxType(): the values of a flat map match the values of its first
+// key, and its keys match no node.
+void collectFieldIds(
+    const Type& nimbleType,
+    const dwio::common::TypeWithId& veloxType,
+    std::string_view key,
+    std::vector<std::optional<int32_t>>& fieldIds) {
+  fieldIds[veloxType.id()] = getFieldId(nimbleType, key);
+  switch (nimbleType.kind()) {
+    case Kind::Scalar:
+    case Kind::TimestampMicroNano:
+      return;
+    case Kind::Row: {
+      const auto& row = nimbleType.asRow();
+      for (uint32_t i = 0; i < row.childrenCount(); ++i) {
+        collectFieldIds(*row.childAt(i), *veloxType.childAt(i), key, fieldIds);
+      }
+      return;
+    }
+    case Kind::Array:
+      collectFieldIds(
+          *nimbleType.asArray().elements(),
+          *veloxType.childAt(0),
+          key,
+          fieldIds);
+      return;
+    case Kind::ArrayWithOffsets:
+      collectFieldIds(
+          *nimbleType.asArrayWithOffsets().elements(),
+          *veloxType.childAt(0),
+          key,
+          fieldIds);
+      return;
+    case Kind::SlidingWindowArray:
+      collectFieldIds(
+          *nimbleType.asSlidingWindowArray().elements(),
+          *veloxType.childAt(0),
+          key,
+          fieldIds);
+      return;
+    case Kind::Map: {
+      const auto& map = nimbleType.asMap();
+      collectFieldIds(*map.keys(), *veloxType.childAt(0), key, fieldIds);
+      collectFieldIds(*map.values(), *veloxType.childAt(1), key, fieldIds);
+      return;
+    }
+    case Kind::SlidingWindowMap: {
+      const auto& map = nimbleType.asSlidingWindowMap();
+      collectFieldIds(*map.keys(), *veloxType.childAt(0), key, fieldIds);
+      collectFieldIds(*map.values(), *veloxType.childAt(1), key, fieldIds);
+      return;
+    }
+    case Kind::FlatMap:
+      collectFieldIds(
+          *nimbleType.asFlatMap().childAt(0),
+          *veloxType.childAt(1),
+          key,
+          fieldIds);
+      return;
+    case Kind::HybridFlatMap:
+      collectFieldIds(
+          nimbleType.asHybridFlatMap().valueType(),
+          *veloxType.childAt(1),
+          key,
+          fieldIds);
+      return;
+  }
+  NIMBLE_UNREACHABLE("Unknown type kind {}.", nimbleType.kind());
+}
+
+// Renames the fields of 'fileSchema', the type that convertToVeloxType()
+// returns for 'nimbleSchema', to the names of the fields of
+// options.fileSchema() with their field IDs, which the file has in the
+// attribute options.fieldIdAttributeKey(). Renames them by position, as the
+// DWRF reader does, when no node of the file has a field ID.
+TypePtr renameColumnsByFieldId(
+    const Type& nimbleSchema,
+    const TypePtr& fileSchema,
+    const dwio::common::ReaderOptions& options) {
+  const auto fileSchemaWithId = dwio::common::TypeWithId::create(fileSchema);
+  std::vector<std::optional<int32_t>> fieldIds(fileSchemaWithId->maxId() + 1);
+  collectFieldIds(
+      nimbleSchema, *fileSchemaWithId, options.fieldIdAttributeKey(), fieldIds);
+  if (std::none_of(fieldIds.begin(), fieldIds.end(), [](const auto& fieldId) {
+        return fieldId.has_value();
+      })) {
+    return dwio::common::Reader::updateColumnNames(
+        fileSchema, options.fileSchema());
+  }
+  return dwio::common::Reader::renameColumnsByFieldId(
+      *fileSchemaWithId,
+      [&](uint32_t nodeId) { return fieldIds[nodeId]; },
+      options.fileSchema(),
+      options.fieldIds(),
+      "$nimble_unmatched_");
+}
+
 TypePtr getFileSchema(
-    const dwio::common::ReaderOptions& options,
-    const TypePtr& fileSchema) {
+    const Type& nimbleSchema,
+    const TypePtr& fileSchema,
+    const dwio::common::ReaderOptions& options) {
   if (options.columnMappingMode() == dwio::common::ColumnMappingMode::kName ||
       !options.fileSchema()) {
     return fileSchema;
+  }
+  if (options.columnMappingMode() ==
+      dwio::common::ColumnMappingMode::kFieldId) {
+    return renameColumnsByFieldId(nimbleSchema, fileSchema, options);
   }
   return dwio::common::Reader::updateColumnNames(
       fileSchema, options.fileSchema());
@@ -149,8 +276,8 @@ std::shared_ptr<ReaderBase> ReaderBase::create(
   const auto& randomSkip = options.randomSkip();
   const auto& scanSpec = options.scanSpec();
   const auto nimbleSchema = loadSchema(*tablet, *pool);
-  auto fileSchema =
-      asRowType(getFileSchema(options, convertToVeloxType(*nimbleSchema)));
+  auto fileSchema = asRowType(
+      getFileSchema(*nimbleSchema, convertToVeloxType(*nimbleSchema), options));
 
   return std::shared_ptr<ReaderBase>(new ReaderBase(
       std::move(input),
@@ -161,7 +288,8 @@ std::shared_ptr<ReaderBase> ReaderBase::create(
       nimbleSchema,
       std::move(fileSchema),
       options.nimbleLazyFileStats(),
-      pool));
+      pool,
+      options));
 }
 
 std::shared_ptr<ReaderBase> ReaderBase::create(
@@ -172,8 +300,8 @@ std::shared_ptr<ReaderBase> ReaderBase::create(
   auto* pool = &options.memoryPool();
   const auto& randomSkip = options.randomSkip();
   const auto& scanSpec = options.scanSpec();
-  auto fileSchema =
-      asRowType(getFileSchema(options, cachedTablet->veloxSchema()));
+  auto fileSchema = asRowType(getFileSchema(
+      *cachedTablet->nimbleSchema(), cachedTablet->veloxSchema(), options));
 
   // Aliased onto the entry so this ReaderBase owns it, not just the tablet.
   // The entry owns the IoStatistics the tablet writes its metadata and index
@@ -191,7 +319,8 @@ std::shared_ptr<ReaderBase> ReaderBase::create(
       cachedTablet->nimbleSchema(),
       std::move(fileSchema),
       options.nimbleLazyFileStats(),
-      pool));
+      pool,
+      options));
 }
 
 ReaderBase::ReaderBase(
@@ -203,7 +332,8 @@ ReaderBase::ReaderBase(
     std::shared_ptr<const Type> nimbleSchema,
     velox::RowTypePtr fileSchema,
     bool lazyFileStats,
-    velox::memory::MemoryPool* pool)
+    velox::memory::MemoryPool* pool,
+    const velox::dwio::common::ReaderOptions& options)
     : input_{std::move(input)},
       tablet_{std::move(tablet)},
       pool_{pool},
@@ -241,7 +371,8 @@ ReaderBase::ReaderBase(
         const auto payload = section->content();
         return VectorizedFileStats::deserialize(
             payload, std::move(section), fileSchema_, *pool_);
-      }()} {}
+      }()},
+      options_{options} {}
 
 bool ReaderBase::hasFileColumnStatistics() const {
   return lazyStats_ != nullptr || !fileColumnStats_.empty();
@@ -281,11 +412,12 @@ LazyInput* StripeStreams::createLazyInput() {
   return lazyInput_.get();
 }
 
-std::optional<common::Region> StripeStreams::streamRegion(int streamId) const {
+std::optional<common::Region> StripeStreams::streamRegion(
+    uint32_t streamId) const {
   NIMBLE_CHECK(stripeIdentifier_.has_value());
   const auto& tablet = readerBase_->tablet();
-  const TabletReader::StreamMetadata location = tablet.streamLocation(
-      *stripeIdentifier_, static_cast<uint32_t>(streamId));
+  const TabletReader::StreamMetadata location =
+      tablet.streamLocation(*stripeIdentifier_, streamId);
   if (location.size == 0) {
     return std::nullopt;
   }
@@ -296,16 +428,17 @@ std::optional<common::Region> StripeStreams::streamRegion(int streamId) const {
 }
 
 std::unique_ptr<dwio::common::SeekableInputStream> StripeStreams::enqueue(
-    int streamId,
+    uint32_t streamId,
     bool lazyColumnIo) {
   const auto region = streamRegion(streamId);
   if (!region.has_value()) {
     return nullptr;
   }
-  dwio::common::StreamIdentifier sid(streamId);
+  dwio::common::StreamIdentifier streamIdentifier(
+      static_cast<int32_t>(streamId));
   auto& input =
       lazyColumnIo ? *lazyInput_->bufferedInput() : readerBase_->input();
-  auto valueInput = input.enqueue(*region, &sid);
+  auto valueInput = input.enqueue(*region, &streamIdentifier);
 
   const auto dictionaryStreamId =
       readerBase_->tablet().stripeDictionaryStreamId(streamId);
@@ -313,8 +446,7 @@ std::unique_ptr<dwio::common::SeekableInputStream> StripeStreams::enqueue(
     return valueInput;
   }
   const auto dictionaryStreamOffset = dictionaryStreamId.value();
-  const auto dictionaryStreamRegion =
-      streamRegion(static_cast<int>(dictionaryStreamOffset));
+  const auto dictionaryStreamRegion = streamRegion(dictionaryStreamOffset);
   // A value stream can use a stripe dictionary in some stripes and direct
   // encoding in others. Direct-encoded stripes omit the dictionary stream.
   if (!dictionaryStreamRegion.has_value()) {
@@ -322,16 +454,15 @@ std::unique_ptr<dwio::common::SeekableInputStream> StripeStreams::enqueue(
   }
   // Each projected value stream is enqueued once and owns a distinct stripe
   // dictionary stream.
-  const auto valueStreamId = static_cast<uint32_t>(streamId);
   NIMBLE_DCHECK(
-      !dictionaryInputs_.contains(valueStreamId),
+      !dictionaryInputs_.contains(streamId),
       "Stripe dictionary stream is already enqueued.");
-  dwio::common::StreamIdentifier dictionarySid{
-      static_cast<int>(dictionaryStreamOffset)};
+  dwio::common::StreamIdentifier dictionaryStreamIdentifier{
+      static_cast<int32_t>(dictionaryStreamOffset)};
   dictionaryInputs_.emplace(
-      valueStreamId,
+      streamId,
       DictionaryInput{
-          input.enqueue(*dictionaryStreamRegion, &dictionarySid),
+          input.enqueue(*dictionaryStreamRegion, &dictionaryStreamIdentifier),
           dictionaryStreamRegion->length});
   return valueInput;
 }
@@ -391,7 +522,7 @@ std::vector<std::optional<StreamLocation>> StripeStreams::locateStreams(
 }
 
 std::shared_ptr<index::StreamIndex> StripeStreams::streamIndex(
-    int streamId) const {
+    uint32_t streamId) const {
   NIMBLE_CHECK(stripeIdentifier_.has_value());
 
   const auto& chunkStats = stripeIdentifier_->chunkStats();
